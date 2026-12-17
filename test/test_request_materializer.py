@@ -141,3 +141,22 @@ def test_imagefile_multipart():
         files={"image": ("x.png", b"\x89PNG\r\n\x1a\n", "image/png")},
     )
     assert isinstance(values["image"], ImageFile)
+
+
+def test_imagefile_multipart_above_starlette_default_part_limit():
+    """Starlette defaults max_part_size to 1 MiB; gate uploads must clear that."""
+    func = _collector(
+        Signature(
+            parameters=[
+                Parameter("image", Parameter.POSITIONAL_OR_KEYWORD, annotation=ImageFile)
+            ]
+        )
+    )
+    # ~1.5 MiB of PNG-ish bytes (header + padding) to exceed the 1024KB default.
+    payload = b"\x89PNG\r\n\x1a\n" + (b"\x00" * (1536 * 1024))
+    values = _materialize(
+        func,
+        "POST",
+        files={"image": ("large.png", payload, "image/png")},
+    )
+    assert isinstance(values["image"], ImageFile)

@@ -25,11 +25,23 @@ except ImportError:
     get_flat_dependant = None
 
 
+# Starlette defaults max_part_size to 1 MiB; keep form parsing aligned with
+# APIPod's upload budget so image/video multipart fields are not rejected early.
+_DEFAULT_MAX_UPLOAD_MB = 1024.0
+
+
+def _max_part_size_bytes(max_upload_file_size_mb: float | None) -> int:
+    mb = max_upload_file_size_mb if max_upload_file_size_mb is not None else _DEFAULT_MAX_UPLOAD_MB
+    return max(1, int(float(mb) * 1024 * 1024))
+
+
 class RequestMaterializer(_fast_api_file_handling_mixin):
     """APIPod request materialization for both ``@endpoint`` and the generic gate."""
 
     def __init__(self, max_upload_file_size_mb: float | None = None) -> None:
-        self.max_upload_file_size_mb = max_upload_file_size_mb if max_upload_file_size_mb is not None else 1024.0
+        self.max_upload_file_size_mb = (
+            max_upload_file_size_mb if max_upload_file_size_mb is not None else _DEFAULT_MAX_UPLOAD_MB
+        )
 
     def prepare(
         self,
@@ -54,7 +66,11 @@ class RequestMaterializer(_fast_api_file_handling_mixin):
         media-toolkit objects. A collector that returns its kwargs is the usual
         ``prepared`` target.
         """
-        values = await solve_request(prepared, request)
+        values = await solve_request(
+            prepared,
+            request,
+            max_part_size=_max_part_size_bytes(self.max_upload_file_size_mb),
+        )
         result = prepared(**values)
         if inspect.isawaitable(result):
             result = await result
@@ -63,12 +79,18 @@ class RequestMaterializer(_fast_api_file_handling_mixin):
         return values
 
 
-async def solve_request(func: Callable, request: Request) -> dict[str, Any]:
+async def solve_request(
+    func: Callable,
+    request: Request,
+    *,
+    max_part_size: int | None = None,
+) -> dict[str, Any]:
     """Run FastAPI dependency solving for ``func`` against ``request``."""
     dependant = get_dependant(path=request.scope.get("path") or request.url.path, call=func)
     flat = get_flat_dependant(dependant) if get_flat_dependant is not None else dependant
     embed = _embed_body_fields(flat)
-    body = await _read_body(request, flat, embed)
+    part_size = max_part_size if max_part_size is not None else _max_part_size_bytes(_DEFAULT_MAX_UPLOAD_MB)
+    body = await _read_body(request, flat, embed, max_part_size=part_size)
     body = _backfill_from_canonical_call(request, flat, embed, body)
     signature = inspect.signature(solve_dependencies).parameters
     async with AsyncExitStack() as stack:
@@ -122,7 +144,13 @@ def _embed_body_fields(flat) -> bool:
         return len(body_params) != 1
 
 
-async def _read_body(request: Request, flat, embed: bool):
+async def _read_body(
+    request: Request,
+    flat,
+    embed: bool,
+    *,
+    max_part_size: int,
+):
     """Read JSON or form body the way FastAPI's mounted route handler does."""
     from fastapi import params
 
@@ -130,6 +158,9 @@ async def _read_body(request: Request, flat, embed: bool):
         from fastapi.dependencies.utils import get_body_field
     except ImportError:
         get_body_field = None
+
+    async def _form():
+        return await request.form(max_part_size=max_part_size)
 
     body_field = (
         get_body_field(flat_dependant=flat, name="body", embed_body_fields=embed)
@@ -142,12 +173,12 @@ async def _read_body(request: Request, flat, embed: bool):
             return None
         content_type = request.headers.get("content-type") or ""
         if "form" in content_type:
-            return await request.form()
+            return await _form()
         if (not content_type) or "json" in content_type:
             return await request.json()
         return raw
     if isinstance(getattr(body_field, "field_info", None), params.Form):
-        return await request.form()
+        return await _form()
     raw = await request.body()
     if not raw:
         return None
